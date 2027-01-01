@@ -5,7 +5,7 @@ from math import sqrt
 import config
 from planner import normalize_zones,local_clear,choose_route,contains,EPS
 
-PROFILES = {"GENTLE": (5,4,3), "NORMAL": (8,6,5), "DEMO": (15,10,8)}
+PROFILES = {"GENTLE": (5,4,3), "NORMAL": (8,6,5), "DEMO": (15,10,8), "FAST": (15,12,10)}
 HOME_CHUNK = {"X":25,"Y":25,"Z":8}
 HOME_BACKOFF = {"X":3,"Y":6,"Z":3}
 HOME_REPEAT = {"X":2,"Y":6,"Z":2}

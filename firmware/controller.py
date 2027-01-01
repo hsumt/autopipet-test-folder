@@ -43,6 +43,15 @@ def selected_grid(dest,cx,cy,rx,ry,mask):
     return [(label,xyz) for label,xyz in vector_grid(dest,8,12,cx,cy,rx,ry)
             if mask[(ord(label[0])-65)*12+int(label[1:])-1]=="1"]
 
+def batch_stops(values):
+    if not values:
+        return ()
+    if not 2<=len(values)<=4 or any(not isinstance(v,int) or not 10<=v<=100 for v in values):
+        raise ValueError("Batch needs 2-4 cumulative stops in 10-100%; zero stops means single dispense")
+    if any(values[i]<=values[i-1] for i in range(1,len(values))):
+        raise ValueError("Batch stops must strictly increase")
+    return tuple(values)
+
 class Stop(RuntimeError):
     pass
 
@@ -61,6 +70,7 @@ class Controller:
         self.test={k:0 for k in "XYZ"} # 0/1/2 = need press / need release / verified
         self.test_enabled=False
         self.dry_key=None
+        self.batch=()
         self.progress=""
         self.eject_allowed=False
         self.in_command=False
@@ -122,7 +132,7 @@ class Controller:
         print("STATUS "+json.dumps({
             "armed":m.armed,"fault":self.fault,"ready":self.ready,"selective_wells":True,
             "servos":list(self.servos.pwm.keys()),"eject_allowed":self.eject_allowed,
-            "plunger_stroke":self.servos.stroke_percent,
+            "plunger_stroke":self.servos.stroke_percent,"batch_stops":list(self.batch),
             "safe_z":m.safe_z,"safe_confirmed":m.safe_confirmed,
             "profile":m.profile,"progress":self.progress,"zones":len(m.zones),"zone_data":m.zones,
             "dry_ok":self.dry_key is not None,"testing":self.test_enabled,
@@ -139,6 +149,7 @@ class Controller:
         self.servos.stop()
         self.fault=str(message)
         self.dry_key=None
+        self.batch=()
         self.progress=""
         self.test_enabled=False
         self.eject_allowed=False
@@ -153,6 +164,7 @@ class Controller:
         self.test={k:0 for k in "XYZ"}
         self.test_enabled=False
         self.dry_key=None
+        self.batch=()
         self.progress=""
         self.fault=None
         self.motion.profile="GENTLE"
@@ -165,58 +177,59 @@ class Controller:
 
     def protocol_key(self,source,points):
         # Exact same geometry and clearance must be dry-tested in this session.
-        return (source,tuple(points),self.motion.safe_z,self.motion.profile,self.motion.zones)
-
-    def transfer_one(self,source,dest):
-        m,s=self.motion,self.servos
-        m.require_arm()
-        s.ready("PLUNGE")
-        m.validate_goto(source)
-        m.validate_goto(dest)
-        m.approach(source)
-        s.set("PLUNGE",True)
-        m.move("Z",source[2])
-        s.set("PLUNGE",False)
-        s.wait(1200)
-        m.goto(dest)
-        s.set("PLUNGE",True)
-        s.wait(500)
-        m.retract_here()
-        s.set("PLUNGE",False)
+        return (source,tuple(points),self.motion.safe_z,self.motion.profile,self.motion.zones,self.batch)
 
     def protocol(self,source,points,dry):
         m,s=self.motion,self.servos
         self.validate_protocol(source,points)
         key=self.protocol_key(source,points)
+        # Empty batch preserves original one-aspiration-per-well procedure.
+        stops=self.batch or (s.stroke_percent,)
+        group_size=len(stops)
         if dry:
             self.dry_key=None
             self.progress="Dry protocol"
             self.status()
         else:
             if key!=self.dry_key:
-                raise ValueError("Dry-run this exact source, well pattern, speed and clearance first")
+                raise ValueError("Dry-run this exact source, well pattern, batch, speed and clearance first")
             s.ready("PLUNGE")
+            s.require_plunger_rest()
+            # A wet run consumes its dry validation even on intermediate failure.
+            self.dry_key=None
         total=len(points)
-        for i,(label,xyz) in enumerate(points):
+        for base in range(0,total,group_size):
             self.check()
-            self.progress=("%s %d/%d: %s"%("Dry" if dry else "Filling",i+1,total,label))
-            self.status()
-            print("NOTICE "+self.progress)
+            group=points[base:base+group_size]
+            # A partial final group aspirates only to its last cumulative stop.
+            # No sensor feedback; dispensing volume depends on measured calibration.
             if dry:
-                # Same source -> destination approach and actual depths as fill.
                 m.goto(source)
-                m.goto(xyz)
-                m.retract_here()
             else:
-                self.transfer_one(source,xyz)
+                m.approach(source)
+                s.plunger_position(stops[len(group)-1])
+                m.move("Z",source[2])
+                s.plunger_position(0)
+                s.wait(1200)
+            for j,(label,xyz) in enumerate(group):
+                self.check()
+                self.progress="%s %d/%d: %s, load %d/%d"%("Dry" if dry else "Filling",base+j+1,total,label,base//group_size+1,(total+group_size-1)//group_size)
+                self.status()
+                print("NOTICE "+self.progress)
+                m.goto(xyz)
+                if not dry:
+                    # Progressive depression; NEVER release between destinations.
+                    s.plunger_position(stops[j])
+                    s.wait(500)
+                m.retract_here()
+            if not dry:
+                # Only release above the final well of this load.
+                s.plunger_position(0)
         if dry:
-            # End above source so the first subsequent wet move starts on
-            # the verified path; also verify the last-well-to-source return.
+            # Check final-to-source route and begin wet at the verified position.
             m.approach(source)
             self.dry_key=key
-        else:
-            self.dry_key=None
-        self.progress=("Dry run complete; above source" if dry else "Transfer complete")
+        self.progress="Dry run complete; above source" if dry else "Transfer complete"
 
     def sensors(self):
         # Read-only diagnostics. No inference of liquid volume or tip presence.
@@ -324,6 +337,17 @@ class Controller:
         elif cmd=="GOTO" and len(a)==4:
             self.dry_key=None
             m.goto(tuple(map(float,a[1:])))
+        elif cmd=="BATCH" and 2<=len(a)<=6:
+            m.require_arm()
+            m.require_homed()
+            n=int(a[1])
+            if n!=len(a)-2:
+                raise ValueError("BATCH count does not match cumulative stops")
+            new_batch=batch_stops(tuple(map(int,a[2:])))
+            s.require_plunger_rest()
+            if new_batch!=self.batch:
+                self.batch=new_batch
+                self.dry_key=None
         elif cmd=="SETSTROKE" and len(a)==2:
             # No motion, no changed XYZ geometry; retain the geometry dry key.
             m.require_arm()

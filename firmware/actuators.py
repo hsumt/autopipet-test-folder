@@ -43,17 +43,11 @@ class Actuators:
             raise ValueError("Release plunger before changing its stroke")
         self.stroke_percent=percent
 
-    def set(self,name,press):
+    def move_us(self,name,dest):
         self.ready(name)
         s=config.SERVO[name]
-        dest=s["press_us"] if press else s["rest_us"]
-        if name=="PLUNGE" and press:
-            # Interpolate PWM only within the mechanically tested rest/full-press
-            # endpoints. Pulse percentage is not linear liquid volume.
-            rest,full=s["rest_us"],s["press_us"]
-            dest=rest+int(round((full-rest)*self.stroke_percent/100))
-            dest=min(max(rest,full),max(min(rest,full),dest))
-        # Endpoints are the user's measured values; never extrapolate or exceed.
+        if not min(s["rest_us"],s["press_us"])<=dest<=max(s["rest_us"],s["press_us"]):
+            raise ValueError("Servo target outside calibrated endpoints")
         current=self.us[name]
         while current!=dest:
             self.check()
@@ -62,6 +56,26 @@ class Actuators:
             self.us[name]=current
             self.wait(20)
         self.wait(300)
+
+    def plunger_position(self,percent):
+        # Absolute cumulative PWM position, not a volume measurement.
+        if not isinstance(percent,int) or not 0<=percent<=100:
+            raise ValueError("Plunger position must be 0-100 percent")
+        rest,full=config.SERVO["PLUNGE"]["rest_us"],config.SERVO["PLUNGE"]["press_us"]
+        dest=rest+int(round((full-rest)*percent/100))
+        dest=min(max(rest,full),max(min(rest,full),dest))
+        self.move_us("PLUNGE",dest)
+
+    def require_plunger_rest(self):
+        if "PLUNGE" in self.pwm and self.us.get("PLUNGE")!=config.SERVO["PLUNGE"]["rest_us"]:
+            raise ValueError("Release plunger before starting or changing batch mode")
+
+    def set(self,name,press):
+        if name=="PLUNGE":
+            self.plunger_position(self.stroke_percent if press else 0)
+        else:
+            s=config.SERVO[name]
+            self.move_us(name,s["press_us"] if press else s["rest_us"])
 
     def eject(self):
         self.ready("EJECT")

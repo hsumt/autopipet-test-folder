@@ -37,6 +37,27 @@ def selected_points(dest,vectors,mask):
             for r in range(8) for c in (range(12) if r%2==0 else range(11,-1,-1))
             if mask[r*12+c]=="1"]
 
+def parse_batch(text):
+    if not text.strip():return ()
+    try: values=tuple(int(v.strip()) for v in text.split(","))
+    except (ValueError,TypeError):raise ValueError("Enter comma-separated cumulative stops, e.g. 30,44")
+    if not 2<=len(values)<=4 or any(not 10<=v<=100 for v in values) or any(a>=b for a,b in zip(values,values[1:])):
+        raise ValueError("Use 2-4 strictly increasing integer stops from 10 to 100, or blank for single dispensing")
+    return values
+
+def estimate_batch(percent,max_aliquots=4):
+    # Idealized Scotch yoke: full PWM span = 180 degrees from dead center.
+    # This is ONLY an editable guess, never a measured liquid calibration.
+    if not 10<=percent<=100:raise ValueError("Single-dose stroke must be 10-100%")
+    displacement=(1-math.cos(math.pi*percent/100))/2
+    n=min(max_aliquots,int((1+1e-9)/displacement))
+    if n<2:raise ValueError("Ideal model has room for only one dose at this stroke; use single dispense")
+    stops=[]
+    for i in range(1,n+1):
+        d=min(1.0,i*displacement)
+        stops.append(int(round(100*math.acos(max(-1,min(1,1-2*d)))/math.pi)))
+    return parse_batch(",".join(map(str,stops)))
+
 class App:
     def __init__(self,root):
         self.root=root
@@ -67,6 +88,9 @@ class App:
         self.profile=tk.StringVar(value="GENTLE")
         self.stroke=tk.StringVar(value="50")
         self.stroke_active=tk.StringVar(value="Active: —")
+        self.batch_text=tk.StringVar(value="")
+        self.batch_active=tk.StringVar(value="Active: —")
+        self.active_profile=tk.StringVar(value="Active: —")
         self.home_dist=tk.StringVar(value="2")
         self.home_axis=None
         self.jog_size=tk.StringVar(value="2")
@@ -95,6 +119,7 @@ class App:
                 v.trace_add("write",lambda *_,k=k:self.station_changed(k))
         for v in (self.rows,self.cols,self.col_axis,self.col_step,self.row_step,self.safe,self.profile,self.vector_mode):
             v.trace_add("write",lambda *_:self.invalidate_dry())
+        self.batch_text.trace_add("write",lambda *_:self.invalidate_dry())
         for v in (self.mask_mode,self.mask):
             v.trace_add("write",lambda *_:self.mask_changed())
         for vs in self.cal.values():
@@ -251,6 +276,13 @@ class App:
         self.btn(amount,"Apply amount",self.apply_stroke,"homed").pack(side="left",padx=4)
         ttk.Label(amount,textvariable=self.stroke_active).pack(side="left",padx=8)
         ttk.Label(p,text="10–100% of the tested servo stroke; NOT calibrated µL. Measure one transfer before a large pattern.",wraplength=920).pack(anchor="w",pady=3)
+        batchbar=ttk.Frame(p);batchbar.pack(fill="x",pady=(5,2))
+        ttk.Label(batchbar,text="Batch stops (%)").pack(side="left")
+        ttk.Entry(batchbar,textvariable=self.batch_text,width=17).pack(side="left",padx=6)
+        self.btn(batchbar,"Estimate stops",self.estimate_stops).pack(side="left",padx=3)
+        self.btn(batchbar,"Apply batch",self.apply_batch,"homed").pack(side="left",padx=3)
+        ttk.Label(batchbar,textvariable=self.batch_active).pack(side="left",padx=8)
+        ttk.Label(p,text="Blank = single dispense. 2–4 increasing cumulative stops = one aspiration, several wells. Verify each dose and hold clearance first.",wraplength=920).pack(anchor="w",pady=3)
         ttk.Label(p,textvariable=self.preview,wraplength=920).pack(anchor="w",pady=8)
         r=ttk.Frame(p);r.pack(fill="x")
         self.btn(r,"Preview grid",self.show_preview).pack(side="left",padx=4)
@@ -260,9 +292,10 @@ class App:
         speed=ttk.LabelFrame(run,text="Motion profile",padding=12)
         speed.pack(fill="x",pady=12)
         r=ttk.Frame(speed);r.pack(fill="x")
-        ttk.Combobox(r,textvariable=self.profile,values=("GENTLE","NORMAL","DEMO"),state="readonly",width=12).pack(side="left")
+        ttk.Combobox(r,textvariable=self.profile,values=("GENTLE","NORMAL","DEMO","FAST"),state="readonly",width=12).pack(side="left")
         self.btn(r,"Apply profile",self.apply_profile,"homed").pack(side="left",padx=6)
-        ttk.Label(speed,text="GENTLE 5/4/3 mm/s     NORMAL 8/6/5 mm/s     DEMO 15/10/8 mm/s (X/Y/Z).\nHigher speeds require verified no missed steps and a fresh dry run.",wraplength=880).pack(anchor="w",pady=5)
+        ttk.Label(r,textvariable=self.active_profile).pack(side="left",padx=6)
+        ttk.Label(speed,text="GENTLE 5/4/3     NORMAL 8/6/5     DEMO 15/10/8     FAST 15/12/10 (X/Y/Z mm/s).\nHigher speeds require verified no missed steps and a fresh dry run.",wraplength=880).pack(anchor="w",pady=5)
         zbox=ttk.LabelFrame(run,text="Trajectory planner",padding=10)
         zbox.pack(fill="x",pady=6)
         r=ttk.Frame(zbox);r.pack(fill="x")
@@ -467,6 +500,9 @@ class App:
                     return
             elif line=="OK SETSTROKE":
                 self.save(quiet=True)
+            elif line=="OK BATCH":
+                self.dry_signature=None
+                self.save(quiet=True)
             elif line in ("OK GRIDDRY","OK GRIDVDRY","OK MASKDRY"):
                 self.dry_signature=old.split(" ",1)[1]
             elif line in ("OK GRIDFILL","OK GRIDVFILL","OK MASKFILL","OK MOVE","OK JOG","OK GOTO","OK RAISE","OK ABOVEXY","OK ZONES","OK PROFILE","OK SAFEZ","OK PARK"):
@@ -506,6 +542,9 @@ class App:
         self.progress.set(st.get("progress") or ("Ready" if homed else "Awaiting setup"))
         self.zone_info.set(("Active verified zones: "+str(st.get("zones"))) if st.get("zones") else "Global safe-Z only")
         self.stroke_active.set(f"Active: {st['plunger_stroke']}%" if "plunger_stroke" in st else "Active: —")
+        b=st.get("batch_stops")
+        self.batch_active.set("Active: —" if b is None else "Active: single" if not b else "Active: "+",".join(map(str,b)))
+        self.active_profile.set("Active: "+str(st.get("profile","—")))
         if self.pending:self.progress.set((st.get("progress") or self.pending)+"  ·  running")
         for k,a in axes.items():
             self.pos[k].set("Unhomed" if a.get("mm") is None else "%.2f"%a["mm"])
@@ -832,7 +871,7 @@ class App:
         summary=f"{nr*nc} wells. A1 ({d[0]:.2f}, {d[1]:.2f}), far corner ({d[0]+dx:.2f}, {d[1]+dy:.2f}); Z {d[2]:.2f} mm."
         if self.state.get("safe_confirmed"):
             safe=float(self.state["safe_z"])
-            speeds={"GENTLE":(5,4,3),"NORMAL":(8,6,5),"DEMO":(15,10,8)}[self.state.get("profile","GENTLE")]
+            speeds={"GENTLE":(5,4,3),"NORMAL":(8,6,5),"DEMO":(15,10,8),"FAST":(15,12,10)}[self.state.get("profile","GENTLE")]
             zones=self.state.get("zone_data",[])
             spm=tuple(3200/float(self.cal[k][0].get()) for k in AXES)
             demo=self.state.get("profile")=="DEMO"
@@ -845,12 +884,52 @@ class App:
         return " ".join(map(str,s+d+[nr,nc]+extra))
 
     def show_preview(self):
-        try:self.grid_args()
+        try:
+            self.grid_args()
+            n=self.mask.get().count("1") if self.mask_mode.get() else int(self.rows.get())*int(self.cols.get())
+            size=len(parse_batch(self.batch_text.get())) or 1
+            self.preview.set(self.preview.get()+f"\n{n} wells, {(n+size-1)//size} aspiration cycles with requested batch.")
         except ValueError as e:self.preview.set(str(e))
+
+    def check_batch(self):
+        requested=parse_batch(self.batch_text.get())
+        if "batch_stops" not in self.state:
+            raise ValueError("Upload the revised batch firmware files and reconnect")
+        if requested!=tuple(self.state.get("batch_stops",[])):
+            raise ValueError("Click Apply batch first; empty batch field means single dispense")
+        return requested
+
+    def estimate_stops(self):
+        try:
+            stops=estimate_batch(self.requested_stroke())
+            proposed=",".join(map(str,stops))
+            if messagebox.askyesno("Ideal Scotch-yoke estimate",
+                    f"Suggested cumulative stops: {proposed}%. This model assumes a 180-degree dead-center sweep; actual linkage contact, air compression and liquid volume are not calibrated. Test TWO aliquots before using a full batch. Enter these editable estimates?"):
+                self.batch_text.set(proposed)
+                self.show_preview()
+        except ValueError as e:
+            self.note(e)
+            messagebox.showinfo("Batch estimate",str(e))
+
+    def apply_batch(self):
+        try:
+            b=parse_batch(self.batch_text.get())
+            if "batch_stops" not in self.state:
+                raise ValueError("Upload the revised batch firmware files and reconnect")
+            if b and not messagebox.askyesno("Multi-dispense",
+                    "Confirm plunger at rest. Stops are cumulative PWM positions, NOT calibrated equal volumes. Verify liquid retention and servo hold, then test a small batch before the lettering run."):
+                return
+            if self.send("BATCH "+str(len(b))+(" "+" ".join(map(str,b)) if b else "")):
+                self.invalidate_dry()
+                self.note("Batch setting only; no movement. Dry-run this geometry before filling.")
+        except ValueError as e:
+            self.note(e)
+            messagebox.showinfo("Batch settings",str(e))
 
     def dry(self):
         try:
             args=self.grid_args()
+            self.check_batch()
             if not {"Source","Destination"}<=self.captured:raise ValueError("Capture or accept physically measured Source and Destination after homing")
             if self.mask_mode.get() and not self.state.get("selective_wells"):raise ValueError("Upload the selective-well controller.py to /ap_final and reconnect")
             count=self.mask.get().count("1") if self.mask_mode.get() else int(self.rows.get())*int(self.cols.get())
@@ -884,10 +963,15 @@ class App:
         try:
             args=self.grid_args()
             if args!=self.dry_signature:raise ValueError("Dry-run the exact pattern again first")
-            n=self.requested_stroke()
-            if self.state.get("plunger_stroke")!=n:
-                raise ValueError("Click Apply amount first to send the requested stroke to the controller")
-            if messagebox.askyesno("Fill wells",f"Applied plunger stroke: {n}% (not calibrated µL). Have you verified actuator clearance and actual delivered volume at this setting? Tip fitted, adequate clean colored water, no changes to stations? Watch the whole run."):
+            b=self.check_batch()
+            if b:
+                description=f"Batch: cumulative stops {', '.join(map(str,b))}%. Verify each aliquot, including short final load, before large runs."
+            else:
+                n=self.requested_stroke()
+                if self.state.get("plunger_stroke")!=n:
+                    raise ValueError("Click Apply amount first to send the requested stroke to the controller")
+                description=f"Applied plunger stroke: {n}% (not calibrated µL)."
+            if messagebox.askyesno("Fill wells",description+" Have you verified actuator clearance, liquid retention and actual delivered volume? Tip fitted, adequate clean colored water, no changes to stations? Watch the whole run."):
                 self.save(quiet=True)
                 self.send(("MASKFILL " if self.mask_mode.get() else "GRIDVFILL " if self.vector_mode.get() else "GRIDFILL ")+args)
         except ValueError as e:
@@ -929,6 +1013,8 @@ class App:
         p=self.profile.get()
         if p=="DEMO" and not messagebox.askyesno("Demo speed","Have you verified normal-speed repeatability, repaired the scraping collar, and confirmed no binding on all axes? Test short moves at the new speed before dry runs."):
             return
+        if p=="FAST" and not messagebox.askyesno("Experimental FAST profile","Unvalidated X15/Y12/Z10. Only use after successful DEMO repeatability, then short unobstructed moves on each axis. Watch Y racking, Z binding and missed steps. Homing stays slow."):
+            return
         if self.send("PROFILE "+p):self.invalidate_dry()
 
     def save(self,quiet=False):
@@ -936,6 +1022,7 @@ class App:
               "coords":{k:[v.get() for v in vs] for k,vs in self.coords.items()},
               "safe":self.safe.get(),
               "stroke_percent":self.stroke.get(),
+              "batch_stops_text":self.batch_text.get(),
               "pattern":{"rows":self.rows.get(),"cols":self.cols.get(),"axis":self.col_axis.get(),"col_step":self.col_step.get(),"row_step":self.row_step.get(),"vector_mode":self.vector_mode.get(),"mask_mode":self.mask_mode.get(),"mask":self.mask.get(),"mask_color":self.mask_color},
               "zone_reference":[[v.get() for v in row] for row in self.zone_values],
               "version":3}
@@ -953,6 +1040,11 @@ class App:
                 for k,vs in group.items():
                     for v,n in zip(vs,d.get(name,{}).get(k,[])):v.set(n)
             self.safe.set(d.get("safe","40"))
+            try:
+                b=str(d.get("batch_stops_text",""))
+                parse_batch(b)
+                self.batch_text.set(b)
+            except ValueError:pass
             try:
                 n=int(d.get("stroke_percent",50))
                 if 10<=n<=100:self.stroke.set(str(n))
